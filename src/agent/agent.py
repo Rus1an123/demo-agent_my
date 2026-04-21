@@ -4,15 +4,20 @@ from typing import Any, cast
 from pydantic import SecretStr
 from dotenv import load_dotenv
 
-# LangChain Imports
-from langchain_openai import AzureChatOpenAI, ChatOpenAI
-from langchain_google_genai import ChatGoogleGenerativeAI
+# Only necessary imports for AWS and MCP
 from langchain_aws import ChatBedrock
 from langchain.agents import create_agent
 from langchain.messages import HumanMessage, SystemMessage
 from langchain.agents.middleware import TodoListMiddleware, ToolRetryMiddleware
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.memory import InMemorySaver
+
+# Try to import observe, fallback to a no-op decorator if missing
+try:
+    from langsmith import observe
+except ImportError:
+    def observe(name=None):
+        return lambda x: x
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -70,48 +75,19 @@ def get_env_or_raise(var_name: str, default: str | None = None) -> str:
     return value
 
 def _build_llm():
-    provider = os.getenv("LLM_PROVIDER", "azure").lower()
-
-    if provider == "azure":
-        return AzureChatOpenAI(
-            azure_deployment=get_env_or_raise("AZURE_OPENAI_DEPLOYMENT_NAME", "gpt-4o"),
-            api_version="2024-12-01-preview",
-            api_key=SecretStr(get_env_or_raise("AZURE_OPENAI_API_KEY")),
-            azure_endpoint=get_env_or_raise("AZURE_OPENAI_ENDPOINT"),
-            temperature=1,
-            max_retries=5,
-        )
-
-    elif provider == "openai":
-        return ChatOpenAI(
-            model=get_env_or_raise("OPENAI_MODEL", "gpt-4o"),
-            api_key=SecretStr(get_env_or_raise("OPENAI_API_KEY")),
-            temperature=1,
-            max_retries=5,
-        )
-
-    elif provider == "gemini":
-        return ChatGoogleGenerativeAI(
-            model=get_env_or_raise("GEMINI_MODEL", "gemini-2.0-flash"),
-            google_api_key=SecretStr(get_env_or_raise("GOOGLE_API_KEY")),
-            temperature=1,
-        )
-
-    elif provider == "bedrock":
-        return ChatBedrock(
-            model=get_env_or_raise("BEDROCK_MODEL_ID", "anthropic.claude-3-5-sonnet-20241022-v2:0"),
-            region=get_env_or_raise("AWS_REGION", "us-east-1"), 
-            model_kwargs={"temperature": 1},
-        )
-
-    else:
-        raise ValueError(f"Unknown LLM_PROVIDER: '{provider}'")
+    # Simple Bedrock builder as requested
+    return ChatBedrock(
+        model=get_env_or_raise("BEDROCK_MODEL_ID", "anthropic.claude-3-5-haiku-20241022-v1:0"),
+        region=get_env_or_raise("AWS_REGION", "us-east-1"), 
+        model_kwargs={"temperature": 1},
+    )
 
 class TestManagementAgent:
     def __init__(self):
         self.llm = _build_llm()
         self.checkpointer = InMemorySaver()
-
+        
+    @observe(name="Jira Agent Run") # Task 3 Tracing
     async def handle_message(
         self,
         message: str,
@@ -119,23 +95,29 @@ class TestManagementAgent:
         thread_id: str = "default",
         system_prompt: str = SYSTEM_PROMPT,
     ) -> dict:
+        # Load tools via MCP
         tools = await load_mcp_tools(mcp_session)
+        
         agent = create_agent(
             model=self.llm,
             tools=tools,
             system_prompt=SystemMessage(content=system_prompt),
             middleware=cast(Any, [
                 TodoListMiddleware(), 
-                ToolRetryMiddleware(on_failure="continue",
-                max_retries=2)
+                ToolRetryMiddleware(on_failure="continue", max_retries=2)
             ]),
             checkpointer=self.checkpointer,
         )
+        
         try:
             return await agent.ainvoke(
                 {"messages": [HumanMessage(content=message)]},
                 {"configurable": {"thread_id": thread_id}},
             )
         except Exception as e:
-            logger.error(f"Error invoking agent: {str(e)}")
+            logger.error(f"Error: {str(e)}")
             raise
+
+
+
+
